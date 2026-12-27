@@ -58,6 +58,7 @@ HEARTBEAT_SEC = int(env("NJIT_HUB_HEARTBEAT_SEC", "25"))
 DEEPSEEK_CONFIG = env("NJIT_HUB_DEEPSEEK_CONFIG", "/var/lib/blockdimension/data/student_verify.json")
 # 启动器客户端（role=launcher）的设备令牌校验：调用官网本机接口，拿到 accountId 即视为有效
 LAUNCHER_VERIFY_URL = env("NJIT_HUB_LAUNCHER_VERIFY_URL", "http://127.0.0.1:8080/api/launcher/me")
+PLATFORM_ADMINS = env("NJIT_HUB_PLATFORM_ADMINS", "")
 PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 4 * 1024 * 1024
 MAX_MODEL_BYTES = int(env("NJIT_HUB_MAX_MODEL_BYTES", str(100 * 1024 * 1024)))
@@ -287,6 +288,9 @@ class Hub:
         self.modules = {}
         self.module_order = []
         self._closed = False
+        self.platform_admins_env = PLATFORM_ADMINS
+        from hub_platform import Platform
+        self.platform = Platform(self)
 
     # ---- 模块注册（通用） ----
 
@@ -361,15 +365,38 @@ class Hub:
                 return
             node_id = str(msg.get("nodeId") or "").strip()
             token = str(msg.get("token") or "").strip()
+            enroll_code = str(msg.get("enroll") or "").strip()
+            enrolled_token = ""
+            if enroll_code:
+                if not node_id or not self.platform.validate_enrollment(node_id, enroll_code):
+                    await self._send_raw(writer, {"v": 1, "type": "error", "code": "enroll_failed", "message": "invalid or expired enrollment code"})
+                    log("node enroll failed: %s from %s" % (node_id, remote))
+                    return
+                enrolled_node = self.get_node(node_id)
+                if enrolled_node:
+                    token = str(enrolled_node["token"])
+                    enrolled_token = token
             node = self.get_node(node_id)
             if (not node) or int(node["enabled"]) != 1 or not token or not hmac.compare_digest(token, str(node["token"])):
                 await self._send_raw(writer, {"v": 1, "type": "error", "code": "auth_failed", "message": "invalid nodeId or token"})
                 log("node auth failed: %s from %s" % (node_id, remote))
                 return
+            server = self.platform.get_server(node_id)
+            if server and server["status"] == "disabled":
+                await self._send_raw(writer, {"v": 1, "type": "error", "code": "server_disabled", "message": "server disabled"})
+                log("node rejected (disabled): %s from %s" % (node_id, remote))
+                return
             capabilities = msg.get("capabilities")
             if not isinstance(capabilities, list):
                 capabilities = []
             capabilities = [str(c).strip() for c in capabilities if str(c).strip()]
+            if server:
+                try:
+                    allowed = json.loads(server.get("allowed_capabilities") or "[]")
+                except Exception:
+                    allowed = []
+                if isinstance(allowed, list) and allowed:
+                    capabilities = [c for c in capabilities if c in allowed]
             meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
             agent = str(msg.get("agent") or "")
             # 同一节点重复连接：踢掉旧连接
@@ -384,15 +411,21 @@ class Hub:
                     "UPDATE nodes SET capabilities=?, agent=?, meta=?, last_seen=?, last_remote=? WHERE id=?",
                     (json.dumps(capabilities), agent, json.dumps(meta, ensure_ascii=False), ts, remote, node_id),
                 )
+                if server and server["status"] == "pending_enroll":
+                    db.execute("UPDATE servers SET status='active', updated_at=? WHERE id=?", (ts, node_id))
             log("node connected: %s (%s) caps=%s" % (node_id, remote, capabilities))
-            await conn.send({
+            welcome = {
                 "v": PROTOCOL_VERSION,
                 "type": "welcome",
                 "hub": "njit-hub",
                 "nodeId": node_id,
                 "heartbeatSec": HEARTBEAT_SEC,
                 "channels": [m for m in self.module_order if m in conn.capabilities],
-            })
+            }
+            if enrolled_token:
+                welcome["token"] = enrolled_token
+                welcome["enrolled"] = True
+            await conn.send(welcome)
             # 连接建立后立刻下发各频道当前完整状态
             for channel in list(self.module_order):
                 if channel in conn.capabilities:
@@ -414,9 +447,23 @@ class Hub:
                     if mtype == "ping":
                         await conn.send({"v": 1, "type": "pong", "ts": int(time.time() * 1000)})
                     elif mtype == "pong":
-                        pass
+                        self.platform.touch_node(node_id)
                     elif mtype == "channel_ack":
                         pass
+                    elif mtype == "event":
+                        events = incoming.get("events")
+                        if not isinstance(events, list):
+                            events = []
+                        ack = self.platform.ingest_events(node_id, events)
+                        await conn.send({"v": 1, "type": "event_ack", "ids": ack, "count": len(ack),
+                                         "ts": int(time.time() * 1000)})
+                        self.platform.touch_node(node_id)
+                    elif mtype == "command_result":
+                        self.platform.record_command_result(node_id, incoming)
+                        self.platform.touch_node(node_id)
+                    elif mtype == "status":
+                        self.platform.update_status(node_id, incoming)
+                        self.platform.touch_node(node_id)
                     elif mtype == "hello":
                         pass
             except asyncio.CancelledError:
@@ -746,6 +793,10 @@ class Hub:
             m = re.fullmatch(r"/admin/nodes/([A-Za-z0-9_-]{1,40})", path)
             if method == "PATCH" and m:
                 await self.http_update_node(reader, headers, writer, m.group(1))
+                return
+            # 统一授权 / 平台管理接口
+            if path.startswith("/admin/platform/"):
+                await self.platform.handle_admin_http(method, path, query, headers, reader, writer)
                 return
             # 模块管理接口
             for name in self.module_order:
