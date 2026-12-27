@@ -59,6 +59,9 @@ def _dst_spans(sessions, server_id, online, now):
 
 
 def _dst_bucket(span, days):
+    # 24 小时视图固定按整点（3600 秒）聚合，桶起点 idx*3600 即整点
+    if days == 1:
+        return 3600
     if days == 0 or days > 31:
         return max(3600, ((int(span) // 500 + 3599) // 3600) * 3600 or 3600)
     if span <= 21600:
