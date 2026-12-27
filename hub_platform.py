@@ -36,6 +36,144 @@ def _json_load(raw, default):
         return default
 
 
+BEIJING_OFFSET = 8 * 3600
+DAY_SECONDS = 86400
+
+
+def _dst_spans(sessions, server_id, online, now):
+    """把某服务器的会话记录还原为在线区间 [start, end)。"""
+    spans = []
+    for s in sessions:
+        if s["server_id"] != server_id:
+            continue
+        start = float(s["started_at"] or 0)
+        if s["active"] and online:
+            end = now
+        else:
+            end = float(s["ended_at"] or s["last_seen"] or 0)
+        if end < start:
+            end = start
+        if end > start:
+            spans.append((start, end))
+    return spans
+
+
+def _dst_bucket(span, days):
+    if days == 0 or days > 31:
+        return max(3600, ((int(span) // 500 + 3599) // 3600) * 3600 or 3600)
+    if span <= 21600:
+        return 60
+    if span <= 86400:
+        return 300
+    if span <= 604800:
+        return 1800
+    return 7200
+
+
+def _dst_series(spans, since, now, days):
+    """按会话区间统计在线人数时间序列（与 MC 采样图表结构一致）。"""
+    visible = []
+    for a, b in spans:
+        start = max(a, since) if since > 0 else max(a, 0.0)
+        end = min(b, now)
+        if end > start:
+            visible.append((start, end))
+    if not visible:
+        return [], _dst_bucket(now - since if since > 0 else 0, days)
+    first = min(a for a, _ in visible)
+    window_start = max(since, first) if since > 0 else first
+    bucket = _dst_bucket(max(0.0, now - window_start), days)
+    covered = {}
+    events = {}
+    for a, b in visible:
+        cursor = a
+        while cursor < b:
+            idx = int(cursor // bucket)
+            tick = idx * bucket
+            seg_end = min(b, tick + bucket)
+            if seg_end > cursor:
+                covered[idx] = covered.get(idx, 0) + (seg_end - cursor)
+                events.setdefault(idx, []).append((cursor, 1))
+                events[idx].append((seg_end, -1))
+            cursor = seg_end
+    series = []
+    for idx in sorted(covered):
+        tick = idx * bucket
+        effective = max(1.0, min(tick + bucket, now) - max(tick, window_start))
+        current = peak = 0
+        for _, delta in sorted(events[idx], key=lambda item: (item[0], item[1])):
+            current += delta
+            if current > peak:
+                peak = current
+        series.append({
+            "t": int(tick), "value": round(covered[idx] / effective, 3),
+            "peak": peak, "known": 1, "attempts": 1,
+        })
+    return series, bucket
+
+
+def _dst_weekday_hours(spans, since, now, days):
+    """按北京时间的星期与小时统计平均同时在线人数（用于「大家常来的时间」）。"""
+    if not spans:
+        return []
+    if since > 0:
+        window_start = since
+    else:
+        window_start = max(0.0, min(a for a, _ in spans))
+    start_day = int((window_start + BEIJING_OFFSET) // DAY_SECONDS)
+    end_day = int((now + BEIJING_OFFSET) // DAY_SECONDS)
+    occurrences = {}
+    for day in range(start_day, end_day + 1):
+        weekday = (day + 3) % 7
+        occurrences[weekday] = occurrences.get(weekday, 0) + 1
+    # 窗口内每个 (星期, 小时) 实际覆盖的秒数（窗口首尾未必是完整一天）
+    bucket_span = {}
+    scan = max(window_start, 0.0)
+    while scan < now:
+        local = scan + BEIJING_OFFSET
+        day = int(local // DAY_SECONDS)
+        hour_start = int(local // 3600) * 3600 - BEIJING_OFFSET
+        seg_end = min(now, hour_start + 3600)
+        if seg_end <= scan:
+            break
+        key = ((day + 3) % 7, int((local // 3600) % 24))
+        bucket_span[key] = bucket_span.get(key, 0) + (seg_end - scan)
+        scan = seg_end
+    totals = {}
+    for a, b in spans:
+        cursor = max(a, window_start)
+        end = min(b, now)
+        while cursor < end:
+            local = cursor + BEIJING_OFFSET
+            day = int(local // DAY_SECONDS)
+            hour_start = int(local // 3600) * 3600 - BEIJING_OFFSET
+            seg_end = min(end, hour_start + 3600)
+            if seg_end <= cursor:
+                break
+            weekday = (day + 3) % 7
+            hour = int((local // 3600) % 24)
+            totals[(weekday, hour)] = totals.get((weekday, hour), 0) + (seg_end - cursor)
+            cursor = seg_end
+    rows = []
+    for (weekday, hour), seconds in sorted(totals.items()):
+        span_seconds = bucket_span.get((weekday, hour), 0) or 3600
+        rows.append({
+            "weekday": weekday, "hour": hour,
+            "average": round(seconds / float(span_seconds), 3),
+            "samples": occurrences.get(weekday, 1) or 1,
+        })
+    return rows
+
+
+def _dst_beijing_days(start, end):
+    if end <= start:
+        return set()
+    first = int((start + BEIJING_OFFSET) // DAY_SECONDS)
+    last = int((end - 1 + BEIJING_OFFSET) // DAY_SECONDS)
+    last = min(last, first + 366)
+    return set(range(first, last + 1))
+
+
 class Platform:
     ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
     SERVER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
@@ -585,14 +723,16 @@ class Platform:
         return out
 
     def public_activity(self, days=7):
+        days = max(0, int(days or 0))
         now = time.time()
-        since = now - max(0, int(days)) * 86400 if days and int(days) > 0 else 0
+        since = now - days * 86400 if days > 0 else 0
         servers = self._dst_servers_public()
         ids = [s["id"] for s in servers]
         online_map = {s["id"]: s["online"] for s in servers}
         name_map = {s["id"]: s["name"] for s in servers}
         sessions = []
         events = []
+        identities = {}
         if ids:
             marks = ",".join("?" for _ in ids)
             with self.connect() as conn:
@@ -602,6 +742,11 @@ class Platform:
                 events = [dict(r) for r in conn.execute(
                     "SELECT * FROM dst_events WHERE server_id IN (%s) ORDER BY ts DESC LIMIT 80" % marks, ids
                 ).fetchall()]
+                identities = {
+                    str(r["external_id"]): str(r["account_id"])
+                    for r in conn.execute("SELECT account_id, external_id FROM game_identities WHERE game='dst'")
+                    if r["external_id"]
+                }
         online_players = []
         for s in sessions:
             if s["active"] and online_map.get(s["server_id"]):
@@ -610,7 +755,14 @@ class Platform:
                     "playerId": s["player_id"], "name": s["player_name"],
                     "shard": s["shard"], "startedAt": s["started_at"],
                     "seconds": max(0, int(now - float(s["started_at"] or now))),
+                    "accountId": identities.get(str(s["player_id"]), ""),
                 })
+        first_seen = {}
+        for s in sessions:
+            key = (s["server_id"], s["player_id"])
+            started = float(s["started_at"] or 0)
+            if key not in first_seen or started < first_seen[key]:
+                first_seen[key] = started
         totals = {}
         for s in sessions:
             if s["ended_at"] is not None and float(s["ended_at"] or 0) < since:
@@ -622,15 +774,28 @@ class Platform:
                 "serverId": s["server_id"], "serverName": name_map.get(s["server_id"], ""),
                 "playerId": s["player_id"], "name": s["player_name"] or s["player_id"],
                 "seconds": 0, "sessions": 0, "lastSeen": 0,
+                "firstSeen": first_seen.get(key, float(s["started_at"] or 0)),
+                "activeDays": 0, "accountId": identities.get(str(s["player_id"]), ""),
+                "_days": set(),
             })
             if s["player_name"]:
                 bucket["name"] = s["player_name"]
             duration = int(s["duration_seconds"] or 0)
+            started = float(s["started_at"] or 0)
             if s["active"] and online_map.get(s["server_id"]):
-                duration = max(0, int(now - float(s["started_at"] or now)))
+                duration = max(0, int(now - started))
+            ended = now if (s["active"] and online_map.get(s["server_id"])) else float(s["ended_at"] or s["last_seen"] or started)
+            if ended < started:
+                ended = started
+            days_start = max(started, since) if since > 0 else max(started, 0.0)
+            days_end = min(ended, now)
+            if days_end > days_start:
+                bucket["_days"].update(_dst_beijing_days(days_start, days_end))
             bucket["seconds"] += duration
             bucket["sessions"] += 1
             bucket["lastSeen"] = max(bucket["lastSeen"], float(s["last_seen"] or 0))
+        for bucket in totals.values():
+            bucket["activeDays"] = len(bucket.pop("_days"))
         leaderboard = sorted(totals.values(), key=lambda x: (-x["seconds"], x["name"]))[:100]
         recent = []
         for ev in events:
@@ -645,11 +810,20 @@ class Platform:
         server_cards = []
         for s in servers:
             online_count = sum(1 for p in online_players if p["serverId"] == s["id"])
+            spans = _dst_spans(sessions, s["id"], s["online"], now)
+            series, bucket = _dst_series(spans, since, now, days)
+            first = None
+            for item in sessions:
+                if item["server_id"] == s["id"]:
+                    started = float(item["started_at"] or 0)
+                    first = started if first is None or started < first else first
             server_cards.append({
                 "id": s["id"], "name": s["name"], "game": s["game"], "online": s["online"],
                 "status": s["status"], "lastSeen": s["lastSeen"], "meta": s["meta"],
                 "connect": s.get("connect") or "",
                 "onlinePlayers": online_count, "capabilities": s["liveCapabilities"] or s["capabilities"],
+                "series": series, "bucket_seconds": bucket, "firstSeen": first,
+                "weekday_hours": _dst_weekday_hours(spans, since, now, days),
             })
         return {
             "generatedAt": now, "days": days, "servers": server_cards,
