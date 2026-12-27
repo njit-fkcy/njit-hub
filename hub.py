@@ -58,6 +58,9 @@ HEARTBEAT_SEC = int(env("NJIT_HUB_HEARTBEAT_SEC", "25"))
 DEEPSEEK_CONFIG = env("NJIT_HUB_DEEPSEEK_CONFIG", "/var/lib/blockdimension/data/student_verify.json")
 # 启动器客户端（role=launcher）的设备令牌校验：调用官网本机接口，拿到 accountId 即视为有效
 LAUNCHER_VERIFY_URL = env("NJIT_HUB_LAUNCHER_VERIFY_URL", "http://127.0.0.1:8080/api/launcher/me")
+# 游戏内登录（饥荒 Mod 弹窗）账号校验：调用官网本机内部接口，需共享令牌 NJIT_GAME_AUTH_TOKEN
+GAME_AUTH_URL = env("NJIT_HUB_GAME_AUTH_URL", "http://127.0.0.1:8080/api/internal/game-login")
+GAME_AUTH_TOKEN = env("NJIT_GAME_AUTH_TOKEN", "")
 PLATFORM_ADMINS = env("NJIT_HUB_PLATFORM_ADMINS", "")
 PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -289,6 +292,8 @@ class Hub:
         self.module_order = []
         self._closed = False
         self.platform_admins_env = PLATFORM_ADMINS
+        self.game_auth_url = GAME_AUTH_URL
+        self.game_auth_token = GAME_AUTH_TOKEN
         from hub_platform import Platform
         self.platform = Platform(self)
 
@@ -464,6 +469,18 @@ class Hub:
                     elif mtype == "status":
                         self.platform.update_status(node_id, incoming)
                         self.platform.touch_node(node_id)
+                    elif mtype == "auth_sync":
+                        # 节点请求已绑定 KU 名单（供 Mod 判断已绑定玩家直接放行）
+                        await conn.send({
+                            "v": 1, "type": "auth_list",
+                            "identities": self.platform.dst_authorized_ids(),
+                            "ts": int(time.time() * 1000),
+                        })
+                        self.platform.touch_node(node_id)
+                    elif mtype == "auth_request":
+                        # 节点转来游戏内登录（饥荒 Mod 弹窗）：校验官网账号并绑定 KU，异步不影响收包
+                        asyncio.create_task(self._handle_auth_request(conn, incoming))
+                        self.platform.touch_node(node_id)
                     elif mtype == "hello":
                         pass
             except asyncio.CancelledError:
@@ -484,6 +501,20 @@ class Hub:
                 writer.close()
             except Exception:
                 pass
+
+    async def _handle_auth_request(self, conn, incoming):
+        """处理节点转来的游戏内登录请求：调用官网本机账号校验，成功即绑定 KU 并回传结果。"""
+        req_id = str(incoming.get("req_id") or "").strip()[:128]
+        payload = incoming.get("payload") if isinstance(incoming.get("payload"), dict) else {}
+        if conn.closed or self.conns.get(conn.node_id) is not conn:
+            return
+        try:
+            res = await asyncio.to_thread(self.platform.handle_game_auth, conn.node_id, payload)
+        except Exception as exc:
+            log("auth request failed: %s" % exc)
+            res = {"ok": False, "error": "internal_error", "message": "认证服务内部错误"}
+        res.update({"v": 1, "type": "auth_result", "req_id": req_id})
+        await conn.send(res)
 
     async def _heartbeat(self, conn):
         interval = max(5, HEARTBEAT_SEC)

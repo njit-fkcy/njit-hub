@@ -13,6 +13,8 @@ import json
 import re
 import secrets
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 
@@ -400,6 +402,93 @@ class Platform:
     def touch_node(self, node_id):
         with self.connect() as conn:
             conn.execute("UPDATE nodes SET last_seen=? WHERE id=?", (_now_iso(), node_id))
+
+    # ---------------- 游戏内登录（饥荒 Mod 弹窗）账号校验与 KU 绑定 ----------------
+
+    def dst_authorized_ids(self):
+        """已绑定官网账号的 DST Klei ID 名单（供 Agent 同步给 Mod 放行）。"""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT external_id FROM game_identities WHERE game='dst' ORDER BY external_id"
+            ).fetchall()
+        return [r["external_id"] for r in rows]
+
+    def _game_login_verify(self, account, password, totp):
+        """调用官网本机内部账号校验接口；密码只用于本次 HTTP 请求，不落盘、不进日志。"""
+        url = str(getattr(self.hub, "game_auth_url", "") or "").strip()
+        token = str(getattr(self.hub, "game_auth_token", "") or "").strip()
+        if not url or not token:
+            return {"ok": False, "error": "auth_not_configured", "message": "官网账号校验服务未配置"}
+        body = json.dumps({"account": account, "password": password, "totp": totp},
+                          ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json",
+            "X-Njit-Game-Auth": token, "User-Agent": "NJIT-Hub/1.0",
+        })
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=12) as resp:
+                raw = resp.read(65536)
+            data = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                return {"ok": False, "error": "auth_forbidden", "message": "官网账号校验未授权（内部令牌不匹配）"}
+            return {"ok": False, "error": "auth_http_%d" % exc.code, "message": "官网账号校验失败，请稍后重试"}
+        except Exception:
+            return {"ok": False, "error": "auth_unavailable", "message": "官网账号校验服务暂不可用，请稍后重试"}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "auth_bad_response", "message": "官网账号校验返回异常"}
+        if data.get("success") is not True:
+            return {"ok": False, "error": str(data.get("code") or "bad_credentials"),
+                    "message": str(data.get("message") or "账号或密码不正确")}
+        account_id = str(data.get("accountId") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "auth_bad_response", "message": "官网账号校验返回异常"}
+        return {"ok": True, "accountId": account_id, "accountName": str(data.get("displayName") or "")}
+
+    def handle_game_auth(self, node_id, payload):
+        """处理游戏内登录：校验官网账号 → 绑定/校验 KU → 返回给 Agent 写回 Mod。"""
+        payload = payload if isinstance(payload, dict) else {}
+        ku = str(payload.get("ku") or payload.get("userid") or "").strip()
+        player_name = str(payload.get("name") or "").strip()[:100]
+        account = str(payload.get("account") or "").strip()[:128]
+        password = payload.get("password")
+        totp = str(payload.get("totp") or "").strip()[:16]
+        if not self.KU_RE.fullmatch(ku):
+            return {"ok": False, "error": "bad_ku", "message": "游戏身份格式无效"}
+        if not account or not isinstance(password, str) or not 1 <= len(password) <= 128:
+            return {"ok": False, "error": "bad_credentials", "message": "请输入官网账号和密码"}
+        server = self.get_server(node_id)
+        if not server or server["status"] == "disabled":
+            return {"ok": False, "error": "server_disabled", "message": "服务器未纳入统一中控或已停用"}
+        verified = self._game_login_verify(account, password, totp)
+        if not verified.get("ok"):
+            self.audit("dst:" + ku, "identity.game_auth_failed",
+                       "%s node=%s" % (verified.get("error"), node_id))
+            return {"ok": False, "error": verified.get("error"), "message": verified.get("message")}
+        account_id = verified["accountId"]
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT account_id FROM game_identities WHERE game='dst' AND external_id=?", (ku,)
+            ).fetchone()
+            if row and row["account_id"] != account_id:
+                self.audit(account_id, "identity.game_auth_conflict",
+                           "dst=%s already bound to another account node=%s" % (ku, node_id))
+                return {"ok": False, "error": "ku_bound_other",
+                        "message": "该饥荒游戏账号已绑定其他官网账号，请先在官网个人中心解除绑定后再试"}
+            conn.execute(
+                "INSERT INTO game_identities(account_id,game,external_id,display_name,created_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(account_id,game) DO UPDATE SET external_id=excluded.external_id, "
+                "display_name=excluded.display_name",
+                (account_id, "dst", ku, player_name, _now_iso()),
+            )
+        self.audit(account_id, "identity.bind", "dst=%s via ingame-login node=%s" % (ku, node_id))
+        return {
+            "ok": True, "accountId": account_id, "displayName": verified.get("accountName", ""),
+            "externalId": ku, "playerName": player_name,
+            "identities": self.dst_authorized_ids(), "ts": int(time.time() * 1000),
+            "message": "登录成功，已绑定官网账号",
+        }
 
     # ---------------- DST events / sessions ----------------
 
