@@ -7,6 +7,7 @@
 - **长连接网关**：TCP/TLS 24443 按行 JSON 协议，节点注册（`nodeId + token + capabilities`）、心跳、频道推送。
 - **本机管理 API**：`127.0.0.1:18290`，请求头 `X-Hub-Admin` 鉴权（`NJIT_HUB_ADMIN_TOKEN`）。
 - **YSM 模块**：模型库（`.zip` / `.ysm` 上传与校验、YSMParser 解密提取元数据、AI 违法审核、公开模型库、按需下发节点、衣柜与授权）。
+- **模型库检索（宫殿化）**：P1 = 作者简介原文（剥离系统拼接的「来源：」「作者联系方式：」），P0.5 = 服务器内置 AI（DeepSeek，复用审核配置）根据 P1 生成的触发词与多级标签（失败自动回退 n-gram），P2 = 模型本体与预览只留指针、不进索引；上传自动建索引、删除自动清索引、启动自动回填缺失索引。
 - **真实 3D 效果预览**：上传时自动渲染 4 个视角（3/4 正面、正面、左侧、背面）的 480×640 PNG，渲染失败自动回退到 `avatar/` 或贴图预览。
 - **启动器社交长连接**：`role=launcher` 设备令牌校验（本机 `/api/launcher/me`），推送徽章/私信等事件。
 
@@ -78,6 +79,19 @@ systemctl restart njit-hub
 
 nginx 将 `/njit-hub/download/`、`/njit-hub/preview/` 反代到 `http://127.0.0.1:18290`（`/download/<id>`、`/preview/<id>/<n>`）。
 
+## 模型库检索（宫殿化 P1 / P0.5 / P2）
+
+- 索引文件落在 `FILES_DIR/palace/engrams/<modelId>/`（`L0.md` 路标、`L1.json` 触发词/标签/切片、`L2.md` P1 原文、`meta.json`），全局 `palace/cues.json`、`palace/ESSENCE.md`、`palace/trails.log`。
+- 数据库新增 `ysm_cues` / `ysm_tags` / `ysm_docs` / `ysm_fts`（FTS5 `tokenize='trigram'`；FTS5 不可用时自动回退 `LIKE`）。
+- 管理 API（均需 `X-Hub-Admin`）：
+  - `GET /admin/ysm/search?q=&depth=0|1|2&limit=12&tag=&include_private=0`：默认 `depth=0` 返回路标，`depth=1` 加 P0.5 切片，`depth=2` 加 P1 原文；P2 只返回 `preview(s)` 与 `download` 指针；公开结果只含 `visibility='public'` 且 `status='active'`。
+  - `GET /admin/ysm/tags?limit=18`：热门标签（公开且现行模型）。
+  - `GET /admin/ysm/models/<id>/index`：查看该模型的 L0/L1/L2/meta。
+  - `POST /admin/ysm/models/<id>/reindex`（body `{"ai": true|false}`）：单模型重抽。
+  - `POST /admin/ysm/reindex-all`（body `{"ai": true|false, "limit": 0}`）：全库重建；`ai=true` 会逐模型调用 DeepSeek 生成触发词（花额度，建议先跑 `limit=10` 看效果）。
+- 上传成功后立即用 n-gram 建索引，再在后台用 DeepSeek 补写 P0.5（有 `api_key` 时）；删除模型时同步清理索引与 engram 目录。
+- **免费网关与安全索引（可选）**：`free_gateway.py` 的 `FreeModelGateway` 实现「自动选模 + 强制免费 + 主机白名单 + 最小载荷 + 严格信封校验 + 原文用完即删」；`local_chunk_model.py` 的 `LocalChunkModel` 是本地规则式语块模型，只从 `触发词:` / `标签:` 信封里抽取词表内标签与合法触发词（过滤注入词、限长限量）。把 `YsmModule._ai_generate_index` 接到 `FreeModelGateway.generate_with_extractor(...)` 即可替换原有单模型 AI 通道，不改变索引表结构。
+
 ## 预览回填
 
 新上传模型会自动生成 3D 预览；如需为已有模型补渲染：
@@ -92,3 +106,5 @@ python3 tools/render_previews.py --only njit_xxx --force
 
 - `ysm_render.py`：来源 [chenx5452321/ysm-ai-engine](https://github.com/chenx5452321/ysm-ai-engine)，遵循 Beerware 许可（见 `YSM_RENDER_LICENSE.txt`），保留原作者署名。
 - 其余代码：方块次元社团 / NJIT MCL 内部项目。
+
+> 线上部署：2027-01-01 已部署到 `skin.njit-fkcy.top`（当前为免费 n-gram 兜底、存量确定性回填，详见工作区 `方块次元网络技术社相关/模型库检索上线说明-2027-01-01.md`，含备份与回滚步骤）。
