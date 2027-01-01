@@ -1992,10 +1992,25 @@ class YsmModule:
     def _read_l2(self, mid):
         return self._read_text(os.path.join(self._engram_dir(mid), "L2.md")).strip()
 
-    def search_models(self, q, depth=0, limit=12, tag=None, include_private=False):
-        """模型库检索：FTS5 trigram（<3 字回退 LIKE）；depth 0 路标 / 1 +P0.5 切片 / 2 +P1 原文；P2 只给指针。"""
+    SEARCH_SORTS = ("relevance", "newest", "popular")
+
+    def _parse_filter_tags(self, tag):
+        if isinstance(tag, (list, tuple)):
+            raw = list(tag)
+        else:
+            raw = str(tag or "").split(",")
+        out = []
+        for t in raw:
+            t = str(t or "").strip()[:40]
+            if t and t not in out:
+                out.append(t)
+        return out[:6]
+
+    def search_models_page(self, q, depth=0, limit=12, tag=None, include_private=False, offset=0, sort=None):
+        """模型库检索（分页版）：FTS5 trigram（<3 字回退 LIKE）；depth 0 路标 / 1 +P0.5 切片 / 2 +P1 原文；P2 只给指针。
+        tag 支持逗号分隔多标签（AND）；sort 支持 relevance/newest/popular；返回 {results,total,offset,limit,sort,mode,...}。"""
         q = str(q or "").strip()
-        tag = str(tag or "").strip() or None
+        tags = self._parse_filter_tags(tag)
         if len(q) > 64:
             q = q[:64]
         try:
@@ -2006,24 +2021,39 @@ class YsmModule:
             limit = max(1, min(50, int(limit or 12)))
         except (TypeError, ValueError):
             limit = 12
-        if not q and not tag:
-            return []
+        try:
+            offset = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        sort = str(sort or "").strip().lower()
+        if sort not in self.SEARCH_SORTS:
+            sort = ""
+        if not q and not tags:
+            return {"query": "", "tags": [], "tag": "", "mode": "empty", "total": 0, "count": 0,
+                    "offset": offset, "limit": limit, "sort": sort or "relevance", "results": []}
         vis_sql = "" if include_private else "AND m.visibility='public'"
         tag_sql = ""
         tag_params = []
-        if tag:
-            tag_sql = "AND EXISTS (SELECT 1 FROM ysm_tags t WHERE t.model_id=m.id AND (t.tag=? OR t.tag LIKE ?))"
-            tag_params = [tag, tag + "/%"]
+        for tg in tags:
+            tag_sql += " AND EXISTS (SELECT 1 FROM ysm_tags t WHERE t.model_id=m.id AND (t.tag=? OR t.tag LIKE ?))"
+            tag_params += [tg, tg + "/%"]
         scored = []
         mode = "like"
+        effective_sort = sort or "relevance"
         with self.hub.db.connect() as conn:
             if not q:
-                # 仅按标签浏览：按创建时间倒序
-                sql = ("SELECT m.id FROM ysm_models m WHERE m.status='active' %s %s "
-                       "ORDER BY m.created_at DESC, m.id LIMIT ?") % (vis_sql, tag_sql)
-                rows = conn.execute(sql, tag_params + [limit]).fetchall()
-                scored = [(r["id"], 0.0) for r in rows]
+                # 仅按标签浏览：默认按创建时间倒序
                 mode = "tag"
+                effective_sort = "popular" if sort == "popular" else "newest"
+                if effective_sort == "popular":
+                    order_sql = ("(SELECT COUNT(DISTINCT g.source) FROM ysm_grants g WHERE g.model_id=m.id "
+                                 "AND g.source LIKE 'select:%') DESC, m.created_at DESC, m.id")
+                else:
+                    order_sql = "m.created_at DESC, m.id"
+                sql = ("SELECT m.id FROM ysm_models m WHERE m.status='active' %s %s ORDER BY %s") % (
+                    vis_sql, tag_sql, order_sql)
+                rows = conn.execute(sql, tag_params).fetchall()
+                scored = [(r["id"], 0.0) for r in rows]
             else:
                 fts_exists = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ysm_fts'"
@@ -2032,10 +2062,10 @@ class YsmModule:
                     sql = ("SELECT f.model_id AS id, bm25(ysm_fts) AS rank FROM ysm_fts f "
                            "JOIN ysm_models m ON m.id=f.model_id "
                            "WHERE ysm_fts MATCH ? AND m.status='active' %s %s "
-                           "ORDER BY rank LIMIT ?") % (vis_sql, tag_sql)
+                           "ORDER BY rank") % (vis_sql, tag_sql)
                     phrase = '"' + q.replace('"', '""') + '"'
                     try:
-                        rows = conn.execute(sql, [phrase] + tag_params + [limit * 3]).fetchall()
+                        rows = conn.execute(sql, [phrase] + tag_params).fetchall()
                         mode = "fts"
                         for r in rows:
                             a = abs(float(r["rank"] or 0.0))
@@ -2052,28 +2082,46 @@ class YsmModule:
                         occ = text.count(q) + text.lower().count(q.lower())
                         scored.append((r["id"], round(min(0.95, 0.25 + 0.1 * occ), 3)))
                     mode = "like"
+                scored = [(mid, sc) for mid, sc in scored if sc >= self.SEARCH_THRESHOLD]
+            if mode != "tag":
+                if effective_sort == "newest":
+                    cmap = {r["id"]: (r["created_at"] or "") for r in conn.execute(
+                        "SELECT id, created_at FROM ysm_models WHERE status='active'").fetchall()}
+                    ordered = sorted(scored, key=lambda x: (cmap.get(x[0], ""), x[0]), reverse=True)
+                elif effective_sort == "popular":
+                    pmap = {r["model_id"]: int(r["n"]) for r in conn.execute(
+                        "SELECT model_id, COUNT(DISTINCT source) AS n FROM ysm_grants "
+                        "WHERE source LIKE 'select:%' GROUP BY model_id").fetchall()}
+                    ordered = sorted(scored, key=lambda x: (-pmap.get(x[0], 0), x[0]))
+                else:
+                    ordered = sorted(scored, key=lambda x: (-x[1], x[0]))
+            else:
+                ordered = scored
+            total = len(ordered)
+            window = ordered[offset:offset + limit]
             out = []
-            for mid, score in sorted(scored, key=lambda x: -x[1]):
-                if mode != "tag" and score < self.SEARCH_THRESHOLD:
-                    continue
+            for mid, score in window:
                 m = conn.execute("SELECT * FROM ysm_models WHERE id=?", (mid,)).fetchone()
                 if not m:
                     continue
-                tags = [r["tag"] for r in conn.execute(
+                tags_rows = [r["tag"] for r in conn.execute(
                     "SELECT tag FROM ysm_tags WHERE model_id=? ORDER BY source DESC, tag", (mid,)
                 ).fetchall()]
                 cues = [r["term"] for r in conn.execute(
                     "SELECT term FROM ysm_cues WHERE model_id=? ORDER BY weight DESC, term LIMIT 8", (mid,)
                 ).fetchall()]
-                item = self._search_item(conn, m, tags, cues, score, mode)
+                item = self._search_item(conn, m, tags_rows, cues, score, mode)
                 if depth >= 1:
                     item["slices"] = self._search_slices(mid, q)
                 if depth >= 2:
                     item["text"] = self._read_l2(mid)
                 out.append(item)
-                if len(out) >= limit:
-                    break
-        return out
+        return {"query": q, "tags": tags, "tag": ",".join(tags), "mode": mode, "total": total,
+                "count": len(out), "offset": offset, "limit": limit, "sort": effective_sort, "results": out}
+
+    def search_models(self, q, depth=0, limit=12, tag=None, include_private=False, offset=0, sort=None):
+        """兼容旧调用：返回结果列表（内部走分页版 search_models_page）。"""
+        return self.search_models_page(q, depth, limit, tag, include_private, offset, sort)["results"]
 
     def hot_tags(self, limit=20):
         try:
@@ -2087,6 +2135,40 @@ class YsmModule:
                 "GROUP BY t.tag ORDER BY c DESC, t.tag LIMIT ?", (limit,)
             ).fetchall()
         return [{"tag": r["tag"], "count": int(r["c"])} for r in rows]
+
+    def suggest(self, q, limit=8):
+        """搜索联想：返回匹配的公开模型名、标签（含数量）与触发词（前缀优先）。"""
+        q = str(q or "").strip()
+        if len(q) > 32:
+            q = q[:32]
+        try:
+            limit = max(1, min(20, int(limit or 8)))
+        except (TypeError, ValueError):
+            limit = 8
+        out = {"q": q, "models": [], "tags": [], "terms": []}
+        if not q:
+            return out
+        like = "%" + q + "%"
+        pref = q + "%"
+        with self.hub.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.name FROM ysm_models m WHERE m.status='active' AND m.visibility='public' "
+                "AND (m.name LIKE ? OR m.id LIKE ?) ORDER BY (m.name LIKE ?) DESC, m.created_at DESC, m.id LIMIT ?",
+                (like, like, pref, limit)).fetchall()
+            out["models"] = [{"id": r["id"], "name": r["name"]} for r in rows]
+            rows = conn.execute(
+                "SELECT t.tag AS tag, COUNT(DISTINCT t.model_id) AS c FROM ysm_tags t "
+                "JOIN ysm_models m ON m.id=t.model_id WHERE m.status='active' AND m.visibility='public' "
+                "AND t.tag LIKE ? GROUP BY t.tag ORDER BY (t.tag LIKE ?) DESC, c DESC, t.tag LIMIT ?",
+                (like, pref, limit)).fetchall()
+            out["tags"] = [{"tag": r["tag"], "count": int(r["c"])} for r in rows]
+            rows = conn.execute(
+                "SELECT c.term AS term, SUM(c.weight) AS w FROM ysm_cues c "
+                "JOIN ysm_models m ON m.id=c.model_id WHERE m.status='active' AND m.visibility='public' "
+                "AND c.term LIKE ? GROUP BY c.term ORDER BY (c.term LIKE ?) DESC, w DESC, c.term LIMIT ?",
+                (like, pref, limit)).fetchall()
+            out["terms"] = [r["term"] for r in rows]
+        return out
 
     def get_model_index(self, model_id):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(model_id or "")):
@@ -2138,6 +2220,9 @@ class YsmModule:
             return True
         if path == "/admin/ysm/tags" and method == "GET":
             await self.admin_tags(writer, query)
+            return True
+        if path == "/admin/ysm/suggest" and method == "GET":
+            await self.admin_suggest(writer, query)
             return True
         if path == "/admin/ysm/reindex-all" and method == "POST":
             await self.admin_reindex_all(reader, headers, writer)
@@ -2348,9 +2433,28 @@ class YsmModule:
             limit = int(query.get("limit") or 12)
         except ValueError:
             limit = 12
+        try:
+            offset = int(query.get("offset") or 0)
+        except ValueError:
+            offset = 0
+        sort = str(query.get("sort") or "").strip().lower()
         include_private = str(query.get("include_private") or "").lower() in ("1", "true", "yes")
-        results = await asyncio.to_thread(self.search_models, q, depth, limit, tag or None, include_private)
-        await self.hub.http_json(writer, 200, {"query": q, "tag": tag, "count": len(results), "results": results})
+        page = await asyncio.to_thread(self.search_models_page, q, depth, limit, tag or None,
+                                       include_private, offset, sort or None)
+        await self.hub.http_json(writer, 200, {
+            "query": q, "tag": page["tag"], "tags": page["tags"], "mode": page["mode"],
+            "count": page["count"], "total": page["total"], "offset": page["offset"],
+            "limit": page["limit"], "sort": page["sort"], "results": page["results"],
+        })
+
+    async def admin_suggest(self, writer, query):
+        q = str(query.get("q") or "").strip()
+        try:
+            limit = int(query.get("limit") or 8)
+        except ValueError:
+            limit = 8
+        data = await asyncio.to_thread(self.suggest, q, limit)
+        await self.hub.http_json(writer, 200, data)
 
     async def admin_tags(self, writer, query):
         try:

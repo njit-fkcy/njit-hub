@@ -84,7 +84,8 @@ nginx 将 `/njit-hub/download/`、`/njit-hub/preview/` 反代到 `http://127.0.0
 - 索引文件落在 `FILES_DIR/palace/engrams/<modelId>/`（`L0.md` 路标、`L1.json` 触发词/标签/切片、`L2.md` P1 原文、`meta.json`），全局 `palace/cues.json`、`palace/ESSENCE.md`、`palace/trails.log`。
 - 数据库新增 `ysm_cues` / `ysm_tags` / `ysm_docs` / `ysm_fts`（FTS5 `tokenize='trigram'`；FTS5 不可用时自动回退 `LIKE`）。
 - 管理 API（均需 `X-Hub-Admin`）：
-  - `GET /admin/ysm/search?q=&depth=0|1|2&limit=12&tag=&include_private=0`：默认 `depth=0` 返回路标，`depth=1` 加 P0.5 切片，`depth=2` 加 P1 原文；P2 只返回 `preview(s)` 与 `download` 指针；公开结果只含 `visibility='public'` 且 `status='active'`。
+  - `GET /admin/ysm/search?q=&depth=0|1|2&limit=12&offset=0&sort=&tag=&include_private=0`：默认 `depth=0` 返回路标，`depth=1` 加 P0.5 切片，`depth=2` 加 P1 原文；P2 只返回 `preview(s)` 与 `download` 指针；公开结果只含 `visibility='public'` 且 `status='active'`。`offset` 分页（响应带 `total/offset/limit`）；`sort` 支持 `relevance`（默认）/`newest`/`popular`（选用人数）；`tag` 支持逗号分隔多标签（AND，如 `tag=风格/可爱,服装/和服`，父级前缀仍可用）。
+  - `GET /admin/ysm/suggest?q=&limit=8`：搜索联想，返回 `models`（公开模型 `id/name`）、`tags`（匹配标签与数量）、`terms`（匹配触发词），前缀优先，不返回 private 模型。
   - `GET /admin/ysm/tags?limit=18`：热门标签（公开且现行模型）。
   - `GET /admin/ysm/models/<id>/index`：查看该模型的 L0/L1/L2/meta。
   - `POST /admin/ysm/models/<id>/ai-profile`（body `{"description": "...", "tags": [...], "triggers": [...]}`）：写入 AI 看图说明（`ysm_models.ai_description`，不覆盖作者原文）、AI 标签与触发词（来源 `ai`，重抽不丢），并重建索引。
