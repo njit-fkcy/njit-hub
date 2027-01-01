@@ -140,6 +140,7 @@ class Database:
                     review TEXT NOT NULL DEFAULT '',
                     preview TEXT NOT NULL DEFAULT '',
                     format TEXT NOT NULL DEFAULT 'zip',
+                    ai_description TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -195,6 +196,8 @@ class Database:
             model_cols = [r[1] for r in conn.execute("PRAGMA table_info(ysm_models)").fetchall()]
             if "format" not in model_cols:
                 conn.execute("ALTER TABLE ysm_models ADD COLUMN format TEXT NOT NULL DEFAULT 'zip'")
+            if "ai_description" not in model_cols:
+                conn.execute("ALTER TABLE ysm_models ADD COLUMN ai_description TEXT NOT NULL DEFAULT ''")
             cols = [r[1] for r in conn.execute("PRAGMA table_info(ysm_grants)").fetchall()]
             if "node_id" not in cols:
                 # 旧结构无节点维度（上线初期 0 数据），直接重建为按节点授权
@@ -1590,8 +1593,9 @@ class YsmModule:
             term = c.get("term")
             if not term:
                 continue
+            src = str(c.get("source") or "user")
             out[term] = {"term": term, "weight": float(c.get("weight") or 1.0),
-                         "count": c.get("count", 1), "source": "user"}
+                         "count": c.get("count", 1), "source": src if src in ("user", "ai") else "user"}
         return sorted(out.values(), key=lambda x: (-x["weight"], x["term"]))
 
     @staticmethod
@@ -1747,14 +1751,23 @@ class YsmModule:
             row = conn.execute("SELECT * FROM ysm_models WHERE id=?", (model_id,)).fetchone()
             if row is None:
                 raise KeyError("no such model: %s" % model_id)
-            user_cues = [{"term": r["term"], "weight": float(r["weight"] or 0.0)}
-                         for r in conn.execute(
-                             "SELECT term, weight FROM ysm_cues WHERE model_id=? AND source='user'", (model_id,)
-                         ).fetchall()]
-            user_tags = [r["tag"] for r in conn.execute(
-                "SELECT tag FROM ysm_tags WHERE model_id=? AND source='user'", (model_id,)
-            ).fetchall()]
+            manual_cues = [{"term": r["term"], "weight": float(r["weight"] or 0.0), "source": r["source"]}
+                           for r in conn.execute(
+                               "SELECT term, weight, source FROM ysm_cues WHERE model_id=? AND source IN ('user','ai')",
+                               (model_id,)
+                           ).fetchall()]
+            manual_tags = [{"tag": r["tag"], "source": r["source"]}
+                           for r in conn.execute(
+                               "SELECT tag, source FROM ysm_tags WHERE model_id=? AND source IN ('user','ai') "
+                               "ORDER BY CASE source WHEN 'user' THEN 0 ELSE 1 END, tag",
+                               (model_id,)
+                           ).fetchall()]
+        user_cues = [c for c in manual_cues if c["source"] == "user"]
+        ai_cues = [c for c in manual_cues if c["source"] == "ai"]
+        user_tags = [r["tag"] for r in manual_tags if r["source"] == "user"]
+        ai_tags = [r["tag"] for r in manual_tags if r["source"] == "ai"]
         author_text, source, contact = self._split_author_text(row["description"])
+        ai_desc = str(row["ai_description"] or "").strip()
         anchors = self._hard_anchors(row)
         cues_auto = []
         tags_auto = []
@@ -1774,9 +1787,11 @@ class YsmModule:
                 log("ai index failed for %s: %s" % (model_id, exc))
         if not cues_auto:
             cues_auto = self._extract_cues(author_text + "\n" + (row["name"] or ""), title=row["name"] or "")
-        cues = self._merge_user_cues(cues_auto, user_cues)
-        tags = list(dict.fromkeys(tags_auto + user_tags))[:10]
-        slices = self._make_slices(author_text, cues)
+        cues = self._merge_user_cues(cues_auto, manual_cues)
+        manual_tag_names = [r["tag"] for r in manual_tags]
+        tags = list(dict.fromkeys(tags_auto + manual_tag_names))[:10]
+        tag_source = {r["tag"]: r["source"] for r in manual_tags}
+        slices = self._make_slices((author_text or "") + (("\n" + ai_desc) if ai_desc else ""), cues)
 
         edir = self._engram_dir(model_id)
         existed = os.path.isdir(edir)
@@ -1784,7 +1799,7 @@ class YsmModule:
         l0 = [
             "# %s" % row["name"],
             "- 作者：%s　许可：%s　格式：%s" % (row["author"] or "—", row["license"] or "—", row["format"] or "ysm"),
-            "- 一句摘要：%s" % self._one_line_summary(author_text),
+            "- 一句摘要：%s" % self._one_line_summary(ai_desc or author_text),
             "- 标签：%s" % ("、".join(tags) if tags else "—"),
             "- 锚点：%s" % ("; ".join(anchors["files"]) if anchors["files"] else "—"),
             "- id：%s　可见性：%s　状态：%s" % (row["id"], row["visibility"], row["status"]),
@@ -1794,9 +1809,11 @@ class YsmModule:
             "sha256": row["sha256"], "size": row["size"], "format": row["format"],
             "visibility": row["visibility"], "status": row["status"],
             "source": source, "contact": contact, "tags": tags, "cues": [c["term"] for c in cues],
+            "ai_description": ai_desc,
             "anchors": anchors,
             "auto": {"cues": cues_auto, "tags": tags_auto},
             "user": {"cues": user_cues, "tags": user_tags},
+            "ai": {"cues": ai_cues, "tags": ai_tags},
             "extract": {"status": gen_status, "generator": gen, "error": ai_error},
         }
         try:
@@ -1821,7 +1838,7 @@ class YsmModule:
 
         doc_text = "\n".join([
             row["name"] or "", row["name"] or "", row["author"] or "", " ".join(tags),
-            " ".join(c["term"] for c in cues), author_text,
+            " ".join(c["term"] for c in cues), author_text, ai_desc,
         ])
         with self.hub.db.connect() as conn:
             conn.execute("DELETE FROM ysm_cues WHERE model_id=?", (model_id,))
@@ -1835,7 +1852,7 @@ class YsmModule:
             for tag in tags:
                 conn.execute(
                     "INSERT OR REPLACE INTO ysm_tags(model_id,tag,source) VALUES(?,?,?)",
-                    (model_id, tag, "user" if tag in user_tags else "auto"),
+                    (model_id, tag, tag_source.get(tag, "auto")),
                 )
             conn.execute(
                 "INSERT INTO ysm_docs(model_id,text,updated_at,gen,gen_status) VALUES(?,?,?,?,?)",
@@ -1850,6 +1867,33 @@ class YsmModule:
         if write_global:
             self._write_global_files()
         return meta
+
+    def set_ai_profile(self, model_id, description=None, tags=None, triggers=None):
+        """写入 AI 看图说明/标签/触发词（不覆盖作者原文），并重建索引。"""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(model_id or "")):
+            raise ValueError("bad model id")
+        with self.hub.db.connect() as conn:
+            row = conn.execute("SELECT id FROM ysm_models WHERE id=?", (model_id,)).fetchone()
+            if row is None:
+                raise KeyError("no such model: %s" % model_id)
+            if description is not None:
+                conn.execute("UPDATE ysm_models SET ai_description=?, updated_at=? WHERE id=?",
+                             (str(description).strip()[:500], now_iso(), model_id))
+            if tags is not None:
+                clean = list(dict.fromkeys(str(t or "").strip()[:40] for t in tags if str(t or "").strip()))
+                conn.execute("DELETE FROM ysm_tags WHERE model_id=? AND source='ai'", (model_id,))
+                for tag in clean[:12]:
+                    conn.execute("INSERT OR REPLACE INTO ysm_tags(model_id,tag,source) VALUES(?,?,'ai')",
+                                 (model_id, tag))
+            if triggers is not None:
+                clean = list(dict.fromkeys(str(t or "").strip()[:40] for t in triggers if str(t or "").strip()))[:20]
+                n = len(clean)
+                total = n * (n + 1) / 2.0 or 1.0
+                conn.execute("DELETE FROM ysm_cues WHERE model_id=? AND source='ai'", (model_id,))
+                for i, term in enumerate(clean):
+                    conn.execute("INSERT OR REPLACE INTO ysm_cues(model_id,term,weight,source) VALUES(?,?,?,'ai')",
+                                 (model_id, term, round((n - i) / total, 3)))
+        return self.index_model(model_id, use_ai=False)
 
     def unindex_model(self, model_id):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(model_id or "")):
@@ -1915,7 +1959,8 @@ class YsmModule:
             "id": m["id"], "title": m["name"], "name": m["name"], "author": m["author"],
             "license": m["license"], "format": m["format"] or "zip", "size": m["size"],
             "uploader": m["uploader"], "tags": tags, "cues": cues, "score": score, "mode": mode,
-            "summary": self._one_line_summary(self._split_author_text(m["description"])[0]),
+            "ai_description": m["ai_description"] or "",
+            "summary": (m["ai_description"] or self._one_line_summary(self._split_author_text(m["description"])[0])),
             "preview": ("/preview/" + m["id"]) if preview_names else "",
             "previews": previews,
             "selectCount": int(selects["n"]) if selects else 0,
@@ -2097,6 +2142,10 @@ class YsmModule:
         if path == "/admin/ysm/reindex-all" and method == "POST":
             await self.admin_reindex_all(reader, headers, writer)
             return True
+        m = re.fullmatch(r"/admin/ysm/models/([A-Za-z0-9_-]{1,64})/ai-profile", path)
+        if m and method == "POST":
+            await self.admin_ai_profile(reader, headers, writer, m.group(1))
+            return True
         m = re.fullmatch(r"/admin/ysm/models/([A-Za-z0-9_-]{1,64})/reindex", path)
         if m and method == "POST":
             await self.admin_reindex_model(reader, headers, writer, m.group(1))
@@ -2163,7 +2212,8 @@ class YsmModule:
         previews = [("/preview/%s/%d" % (row["id"], i)) for i in range(len(preview_names))]
         out = {
             "id": row["id"], "name": row["name"], "author": row["author"], "license": row["license"],
-            "description": row["description"], "uploader": row["uploader"], "uploaderAccount": row["uploader_account"],
+            "description": row["description"], "ai_description": row["ai_description"] or "",
+            "uploader": row["uploader"], "uploaderAccount": row["uploader_account"],
             "visibility": row["visibility"], "sha256": row["sha256"], "size": row["size"], "status": row["status"],
             "review": row["review"], "preview": ("/preview/" + row["id"]) if preview_names else "",
             "previews": previews, "format": row["format"] or "zip",
@@ -2325,6 +2375,37 @@ class YsmModule:
             return data
         except Exception:
             return None
+
+    async def admin_ai_profile(self, reader, headers, writer, model_id):
+        data = await self._read_optional_json(reader, headers)
+        if data is None:
+            await self.hub.http_json(writer, 400, {"error": "bad_json"})
+            return
+        with self.hub.db.connect() as conn:
+            row = conn.execute("SELECT 1 FROM ysm_models WHERE id=? AND status='active'", (model_id,)).fetchone()
+        if not row:
+            await self.hub.http_json(writer, 404, {"error": "model_not_found"})
+            return
+        tags = data.get("tags")
+        triggers = data.get("triggers")
+        if tags is not None and not isinstance(tags, list):
+            await self.hub.http_json(writer, 400, {"error": "bad_tags"})
+            return
+        if triggers is not None and not isinstance(triggers, list):
+            await self.hub.http_json(writer, 400, {"error": "bad_triggers"})
+            return
+        try:
+            await asyncio.to_thread(self.set_ai_profile, model_id, data.get("description"), tags, triggers)
+        except KeyError:
+            await self.hub.http_json(writer, 404, {"error": "model_not_found"})
+            return
+        except Exception as exc:
+            await self.hub.http_json(writer, 500, {"error": "index_failed", "message": str(exc)[:200]})
+            return
+        self.hub.db.audit("admin", "ysm.ai_profile", model_id)
+        index = await asyncio.to_thread(self.get_model_index, model_id)
+        meta = (index or {}).get("meta") if isinstance(index, dict) else None
+        await self.hub.http_json(writer, 200, {"ok": True, "model_id": model_id, "meta": meta})
 
     async def admin_reindex_model(self, reader, headers, writer, model_id):
         data = await self._read_optional_json(reader, headers)

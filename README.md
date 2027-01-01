@@ -87,6 +87,7 @@ nginx 将 `/njit-hub/download/`、`/njit-hub/preview/` 反代到 `http://127.0.0
   - `GET /admin/ysm/search?q=&depth=0|1|2&limit=12&tag=&include_private=0`：默认 `depth=0` 返回路标，`depth=1` 加 P0.5 切片，`depth=2` 加 P1 原文；P2 只返回 `preview(s)` 与 `download` 指针；公开结果只含 `visibility='public'` 且 `status='active'`。
   - `GET /admin/ysm/tags?limit=18`：热门标签（公开且现行模型）。
   - `GET /admin/ysm/models/<id>/index`：查看该模型的 L0/L1/L2/meta。
+  - `POST /admin/ysm/models/<id>/ai-profile`（body `{"description": "...", "tags": [...], "triggers": [...]}`）：写入 AI 看图说明（`ysm_models.ai_description`，不覆盖作者原文）、AI 标签与触发词（来源 `ai`，重抽不丢），并重建索引。
   - `POST /admin/ysm/models/<id>/reindex`（body `{"ai": true|false}`）：单模型重抽。
   - `POST /admin/ysm/reindex-all`（body `{"ai": true|false, "limit": 0}`）：全库重建；`ai=true` 会逐模型调用 DeepSeek 生成触发词（花额度，建议先跑 `limit=10` 看效果）。
 - 上传成功后立即用 n-gram 建索引，再在后台用 DeepSeek 补写 P0.5（有 `api_key` 时）；删除模型时同步清理索引与 engram 目录。
